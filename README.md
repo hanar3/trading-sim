@@ -63,10 +63,20 @@ The matching engine implements a price-time priority order book.
 Orders are organized by price level, with FIFO ordering within each level:
 
 - `BTreeMap` maintains ordered price levels.
-- `VecDeque` maintains insertion order within each price level.
-- `HashMap` provides direct lookup of orders by ID.
+- A shared slot arena (`Vec`) stores orders with previous/next indices.
+- Each price level keeps a FIFO head/tail; vacant slots form a reusable free list.
+- `HashMap` maps order IDs to private slot indices for direct lookup.
 
 Buy orders are matched against the lowest available ask, while sell orders are matched against the highest available bid.
+
+Cancellation immediately repairs queue links, removes empty price levels, and
+returns the slot to the free list. No cancelled entries are left for a future
+matching call to traverse. Queue unlinking is constant work; price-tree lookup and
+empty-level removal remain O(log P). The arena retains peak capacity for reuse.
+
+Slot indices never leave the book. Callers use monotonically assigned order IDs,
+and snapshots are copies; introducing public/cached slot handles would require
+revisiting stale-handle protection.
 
 When an incoming limit order crosses the spread, the engine consumes available liquidity according to price priority and then time priority. Any remaining quantity is added to the corresponding side of the book.
 
@@ -97,8 +107,10 @@ This separation keeps persistence concerns independent of the matching engine.
 
 The matching loop has one writer on a dedicated thread. Tests cover price priority,
 FIFO, maker-price execution, partial fills, quantity conservation, and cancellation
-at every queue position on both sides. A deterministic 4,000-command workload is
-also checked against a separate vector-based reference model.
+at every queue position on both sides. A deterministic 16,000-command workload is
+checked against a separate vector-based reference model, with queue/free-list
+invariants validated after every command. Tests also cover every removal order of
+a four-order queue, fragmented slot reuse, vector growth, and last-level cleanup.
 
 - Invalid sides, zero values, unsupported pairs, and values outside the supported
   signed 64-bit range are rejected before matching. The gateway limits currency
@@ -121,8 +133,9 @@ recovery. See [LOCAL_RUN.md](LOCAL_RUN.md) for the restart boundary and limitati
 ## Performance
 
 The Criterion suite measures no-match insertion, one-order matching, walking five
-price levels, partial fills, and cancellation. Each fixture has 1,000 bid levels
-and 1,000 ask levels. `iter_batched_ref` excludes fixture creation and book
+price levels, partial fills, and cancellation. The normal-operation fixtures have 1,000 bid levels
+and 1,000 ask levels. A compact comparison target keeps the former lazy book only
+as a benchmark fixture and covers cancellation debt, total lifecycle work, and churn. `iter_batched_ref` excludes fixture creation and book
 destruction from the timed operation.
 
 ```sh
@@ -158,41 +171,29 @@ Potential improvements include:
 - Dead-letter handling and operational metrics
 - Improved benchmark coverage and performance analysis
 - Market data distribution and candle generation
-- Correlated command acknowledgments and order-status queries
+- Correlated engine rejection events and durable command acknowledgments
 - Multi-engine deployment and service discovery
 
 ## Order book design
 ```mermaid
 flowchart TB
-    OB["OrderBook"]
-
-    OB --> BIDS["Bids: BTreeMap"]
+    OB["OrderBook"] --> BIDS["Bids: BTreeMap"]
     OB --> ASKS["Asks: BTreeMap"]
-    OB --> INDEX["Orders: HashMap<OrderId, OrderHandle>"]
-
-    BIDS --> B1["Price: 102"]
-    BIDS --> B2["Price: 101"]
-    BIDS --> B3["Price: 100"]
-
-    ASKS --> A1["Price: 103"]
-    ASKS --> A2["Price: 104"]
-    ASKS --> A3["Price: 105"]
-
-    B1 --> BQ["VecDeque"]
-    BQ --> BO1["Order #1"]
-    BQ --> BO2["Order #2"]
-
-    A1 --> AQ["VecDeque"]
-    AQ --> AO1["Order #3"]
-    AQ --> AO2["Order #4"]
-
-    INDEX -.-> BO1
-    INDEX -.-> BO2
-    INDEX -.-> AO1
-    INDEX -.-> AO2
+    OB --> INDEX["HashMap: OrderId → slot"]
+    OB --> ARENA["Shared Vec of occupied / vacant slots"]
+    BIDS --> BIDLEVEL["Price level: head / tail"]
+    ASKS --> ASKLEVEL["Price level: head / tail"]
+    BIDLEVEL --> BIDQ["Slot links preserve buy FIFO"]
+    ASKLEVEL --> ASKQ["Slot links preserve sell FIFO"]
+    BIDQ -.-> ARENA
+    ASKQ -.-> ARENA
+    INDEX -.-> ARENA
+    OB --> FREE["Free-list head"]
+    FREE --> VACANT["Vacant slot → next free slot"]
+    VACANT -.-> ARENA
 ```
 
-The order book maintains separate bid and ask sides, each organized by price. Each price level contains a FIFO queue, ensuring orders at the same price are matched in arrival order. A separate hash map provides direct access to orders by ID, allowing efficient cancellation without scanning the entire book.
+The order book maintains separate bid and ask sides, each organized by price. Each price level holds the head and tail of an indexed doubly linked FIFO queue. A separate hash map resolves order IDs to slots. Cancellation reconnects neighbours immediately, and subsequent insertion can reuse the slot at the logical tail without changing FIFO priority.
 
 ```mermaid
 flowchart TD

@@ -101,8 +101,8 @@ table is an acceptance ledger, not a live remaining-quantity order book.
   without requeueing. There is no dead-letter queue yet.
 - Each event must have a nonempty AMQP message ID. Legacy events without IDs are
   rejected. Event receipts are retained indefinitely for deduplication.
-- Cancellation uses lazy queue removal. Cancelled orders never execute, but their
-  queue entries can remain until matching visits that level.
+- Cancellation unlinks orders and removes empty price levels immediately. Slots
+  are reused; arena capacity is retained for future orders rather than shrinking.
 - Per-message channels and frame sizes are bounded. Connection count and connection
   lifetime are not yet bounded; this is a local experimental service.
 

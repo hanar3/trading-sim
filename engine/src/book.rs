@@ -1,74 +1,179 @@
+//! Price-time priority book with eager cancellation and reusable indexed slots.
+//! Slot indices are private; callers always resolve monotonically assigned IDs.
+//! Vacant slots embed the free-list link, so releasing a slot needs no new allocation.
 use crate::messages::trading::Side;
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, HashMap, VecDeque},
-    rc::Rc,
-};
+use std::collections::{BTreeMap, HashMap};
 
-type Price = u64;
-type Quantity = u64;
-type OrderId = u64;
-type OrderHandle = Rc<RefCell<Order>>;
-
+/// A copy of a currently resting order; it contains no arena handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OrderStatus {
-    Open,
-    Filled,
-    Cancelled,
-}
-
-#[derive(Debug, Clone)]
 pub struct Order {
-    pub id: OrderId,
+    pub id: u64,
     pub side: Side,
-    pub price: Price,
-    pub quantity: Quantity,
-    pub status: OrderStatus,
+    pub price: u64,
+    pub quantity: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trade {
-    pub taker_order_id: OrderId,
-    pub maker_order_id: OrderId,
-    pub quantity: Quantity,
-    pub price: Price,
+    pub taker_order_id: u64,
+    pub maker_order_id: u64,
+    pub quantity: u64,
+    pub price: u64,
 }
 
-#[derive(Debug, Clone)]
+type Index = usize;
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    id: u64,
+    side: Side,
+    price: u64,
+    quantity: u64,
+    prev: Option<Index>,
+    next: Option<Index>,
+}
+#[derive(Debug)]
+enum Slot {
+    Occupied(Node),
+    Vacant { next_free: Option<Index> },
+}
+#[derive(Default, Debug)]
+struct Level {
+    head: Option<Index>,
+    tail: Option<Index>,
+}
+
+#[derive(Debug)]
 pub struct OrderBook {
-    pub bids: BTreeMap<Price, VecDeque<OrderHandle>>,
-    pub asks: BTreeMap<Price, VecDeque<OrderHandle>>,
-    pub orders: HashMap<OrderId, OrderHandle>,
-    pub next_order_id: OrderId,
-    pub trades_buffer: Vec<Trade>,
+    slots: Vec<Slot>,
+    free_head: Option<Index>,
+    by_id: HashMap<u64, Index>,
+    bids: BTreeMap<u64, Level>,
+    asks: BTreeMap<u64, Level>,
+    next_id: u64,
+    trades: Vec<Trade>,
 }
-
-// BTC-USD
+#[derive(Debug, PartialEq, Eq)]
+pub struct StorageStats {
+    pub slots: usize,
+    pub capacity: usize,
+    pub active_orders: usize,
+    pub free_slots: usize,
+}
+impl Default for OrderBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl OrderBook {
     pub fn new() -> Self {
-        OrderBook {
+        Self {
+            slots: Vec::new(),
+            free_head: None,
+            by_id: HashMap::new(),
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
-            trades_buffer: Vec::with_capacity(32),
-            orders: HashMap::new(),
-            next_order_id: 1,
+            next_id: 1,
+            trades: Vec::with_capacity(32),
         }
     }
-
-    fn get_next_order_id(&mut self) -> Result<OrderId, &'static str> {
-        if self.next_order_id > i64::MAX as u64 {
-            return Err("order ID range exhausted");
+    fn node(&self, index: Index) -> &Node {
+        match &self.slots[index] {
+            Slot::Occupied(node) => node,
+            Slot::Vacant { .. } => panic!("internal link references a free slot"),
         }
-        let id = self.next_order_id;
-        self.next_order_id += 1;
-        Ok(id)
     }
-
+    fn node_mut(&mut self, index: Index) -> &mut Node {
+        match &mut self.slots[index] {
+            Slot::Occupied(node) => node,
+            Slot::Vacant { .. } => panic!("internal link references a free slot"),
+        }
+    }
+    fn allocate(&mut self, node: Node) -> Index {
+        if let Some(index) = self.free_head {
+            let Slot::Vacant { next_free } = self.slots[index] else {
+                panic!("occupied free-list head")
+            };
+            self.free_head = next_free;
+            self.slots[index] = Slot::Occupied(node);
+            index
+        } else {
+            let index = self.slots.len();
+            self.slots.push(Slot::Occupied(node));
+            index
+        }
+    }
+    fn append(&mut self, id: u64, side: Side, price: u64, quantity: u64) {
+        let levels = if side == Side::Buy {
+            &self.bids
+        } else {
+            &self.asks
+        };
+        let prev = levels.get(&price).and_then(|level| level.tail);
+        let index = self.allocate(Node {
+            id,
+            side,
+            price,
+            quantity,
+            prev,
+            next: None,
+        });
+        if let Some(prev) = prev {
+            self.node_mut(prev).next = Some(index);
+        }
+        let levels = if side == Side::Buy {
+            &mut self.bids
+        } else {
+            &mut self.asks
+        };
+        let level = levels.entry(price).or_default();
+        if level.head.is_none() {
+            level.head = Some(index);
+        }
+        level.tail = Some(index);
+        self.by_id.insert(id, index);
+    }
+    /// Caller has copied the live node. Repair every link/index before slot reuse.
+    fn unlink(&mut self, index: Index, node: Node) {
+        if let Some(prev) = node.prev {
+            self.node_mut(prev).next = node.next;
+        }
+        if let Some(next) = node.next {
+            self.node_mut(next).prev = node.prev;
+        }
+        let levels = if node.side == Side::Buy {
+            &mut self.bids
+        } else {
+            &mut self.asks
+        };
+        let level = levels
+            .get_mut(&node.price)
+            .expect("missing live price level");
+        if node.prev.is_none() {
+            level.head = node.next;
+        }
+        if node.next.is_none() {
+            level.tail = node.prev;
+        }
+        if level.head.is_none() {
+            levels.remove(&node.price);
+        }
+        self.by_id.remove(&node.id);
+        self.slots[index] = Slot::Vacant {
+            next_free: self.free_head,
+        };
+        self.free_head = Some(index);
+    }
+    pub fn cancel_order(&mut self, id: u64) -> Result<(), &'static str> {
+        let index = *self.by_id.get(&id).ok_or("Order not found")?;
+        let node = *self.node(index);
+        self.unlink(index, node);
+        Ok(())
+    }
     pub fn add_limit_order(
         &mut self,
         side: Side,
-        price: Price,
-        quantity: Quantity,
+        price: u64,
+        quantity: u64,
     ) -> Result<(u64, &Vec<Trade>), &'static str> {
         if side == Side::Unspecified {
             return Err("side must be buy or sell");
@@ -76,175 +181,149 @@ impl OrderBook {
         if price == 0 || quantity == 0 || price > i64::MAX as u64 || quantity > i64::MAX as u64 {
             return Err("price and quantity must be positive signed 64-bit integers");
         }
-        let order_id = self.get_next_order_id()?;
-        log::debug!("next order id > {}", order_id);
-        let order_handle = Rc::new(RefCell::new(Order {
-            id: order_id,
-            side,
-            price,
-            quantity,
-            status: OrderStatus::Open,
-        }));
-
-        let mut order = order_handle.borrow_mut();
-        self.match_order(&mut order);
-
-        if order.quantity > 0 {
-            let book_side = match side {
-                Side::Buy => &mut self.bids,
-                Side::Sell => &mut self.asks,
-                Side::Unspecified => panic!("no side unspecied allowed"),
+        if self.next_id > i64::MAX as u64 {
+            return Err("order ID range exhausted");
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut remaining = quantity;
+        self.trades.clear();
+        while remaining > 0 {
+            let best = if side == Side::Buy {
+                self.asks.first_key_value()
+            } else {
+                self.bids.last_key_value()
             };
-
-            // Create a new price level
-            book_side
-                .entry(price)
-                .or_insert_with(VecDeque::new)
-                .push_back(Rc::clone(&order_handle));
-            self.orders.insert(order_id, Rc::clone(&order_handle));
-        }
-
-        Ok((order_id, &self.trades_buffer))
-    }
-
-    pub fn cancel_order(&mut self, order_id: OrderId) -> Result<(), &'static str> {
-        let order_handle = match self.orders.get(&order_id) {
-            Some(handle) => handle.clone(),
-            None => return Err("Order not found"),
-        };
-
-        let mut order = order_handle.borrow_mut();
-
-        if order.status != OrderStatus::Open {
-            return Err("Order is not open");
-        }
-
-        order.status = OrderStatus::Cancelled;
-        self.orders.remove(&order_id);
-        Ok(())
-    }
-
-    fn match_order(&mut self, taker_order: &mut Order) {
-        log::debug!("matching order # = {}", taker_order.id);
-        self.trades_buffer.clear();
-
-        let book_to_match = match taker_order.side {
-            Side::Unspecified => panic!("no side unspecied allowed"),
-            Side::Buy => {
-                log::debug!(
-                    "side is buy, matching order # {} against asks",
-                    taker_order.id
-                );
-                &mut self.asks
-            }
-            Side::Sell => {
-                log::debug!(
-                    "side is sell, matching order # {} against bids",
-                    taker_order.id
-                );
-                &mut self.bids
-            }
-        };
-
-        loop {
-            if taker_order.quantity == 0 {
+            let Some((&maker_price, level)) = best else {
+                break;
+            };
+            if (side == Side::Buy && price < maker_price)
+                || (side == Side::Sell && price > maker_price)
+            {
                 break;
             }
-            let best_price = match taker_order.side {
-                Side::Unspecified => panic!("no side unspecied allowed"),
-                Side::Buy => book_to_match.keys().next().cloned(),
-                Side::Sell => book_to_match.keys().next_back().cloned(),
-            };
-
-            let best_price = match best_price {
-                Some(p) => p,
-                None => break,
-            };
-
-            match taker_order.side {
-                Side::Buy if taker_order.price < best_price => break,
-                Side::Sell if taker_order.price > best_price => break,
-                Side::Unspecified => panic!("no side unspecied allowed"),
-                _ => (),
-            };
-
-            let mut level_drained = false;
-            let mut front_pops_needed = 0;
-
-            if let Some(price_level_queue) = book_to_match.get_mut(&best_price) {
-                let is_ghost = if let Some(maker_handle) = price_level_queue.front() {
-                    maker_handle.borrow().status != OrderStatus::Open
-                } else {
-                    book_to_match.remove(&best_price); // level is drained
-                    continue;
-                };
-
-                if is_ghost {
-                    price_level_queue.pop_front();
-                    continue;
-                }
-
-                while let Some(maker_handle) = price_level_queue.front() {
-                    let mut maker_order = maker_handle.borrow_mut();
-
-                    if taker_order.quantity == 0 {
-                        break;
-                    }
-
-                    let trade_quantity = taker_order.quantity.min(maker_order.quantity);
-                    log::debug!(
-                        "filled qty {} for taker_order # {} and maker_order {}",
-                        trade_quantity,
-                        taker_order.id,
-                        maker_order.id
-                    );
-
-                    self.trades_buffer.push(Trade {
-                        taker_order_id: taker_order.id,
-                        maker_order_id: maker_order.id,
-                        quantity: trade_quantity,
-                        price: maker_order.price,
-                    });
-
-                    taker_order.quantity -= trade_quantity;
-                    maker_order.quantity -= trade_quantity;
-
-                    if maker_order.quantity == 0 {
-                        maker_order.status = OrderStatus::Filled;
-                        self.orders.remove(&maker_order.id);
-                        front_pops_needed += 1;
-                        break;
-                    }
-                }
-
-                if front_pops_needed > 0 {
-                    loop {
-                        if front_pops_needed == 0 {
-                            break;
-                        }
-                        front_pops_needed -= 1;
-                        price_level_queue.pop_front();
-                    }
-                }
-
-                if price_level_queue.is_empty() {
-                    level_drained = true;
-                }
-            }
-
-            if level_drained {
-                book_to_match.remove(&best_price);
+            let index = level.head.expect("empty price level");
+            let maker = *self.node(index);
+            let filled = remaining.min(maker.quantity);
+            self.trades.push(Trade {
+                maker_order_id: maker.id,
+                taker_order_id: id,
+                price: maker.price,
+                quantity: filled,
+            });
+            remaining -= filled;
+            if filled == maker.quantity {
+                self.unlink(index, maker);
+            } else {
+                self.node_mut(index).quantity -= filled;
             }
         }
-        log::debug!(
-            "no more price levels to go through for order #{}",
-            taker_order.id
-        );
+        // Fully executed takers never consume a slot. Residuals append by links,
+        // independent of the numerical position of a reused slot.
+        if remaining > 0 {
+            self.append(id, side, price, remaining);
+        }
+        Ok((id, &self.trades))
+    }
+    /// Current order state, resolved by ID rather than a reusable slot handle.
+    pub fn order(&self, id: u64) -> Option<Order> {
+        self.by_id.get(&id).map(|&index| self.snapshot(index))
+    }
+    pub fn best_bid(&self) -> Option<u64> {
+        self.bids.last_key_value().map(|(&price, _)| price)
+    }
+    pub fn best_ask(&self) -> Option<u64> {
+        self.asks.first_key_value().map(|(&price, _)| price)
+    }
+    fn snapshot(&self, index: Index) -> Order {
+        let node = self.node(index);
+        Order {
+            id: node.id,
+            side: node.side,
+            price: node.price,
+            quantity: node.quantity,
+        }
+    }
+    pub fn active_orders(&self) -> impl Iterator<Item = Order> + '_ {
+        self.by_id.values().map(|&index| self.snapshot(index))
+    }
+    pub fn storage_stats(&self) -> StorageStats {
+        StorageStats {
+            slots: self.slots.len(),
+            capacity: self.slots.capacity(),
+            active_orders: self.by_id.len(),
+            free_slots: self.slots.len() - self.by_id.len(),
+        }
+    }
+    /// Expensive diagnostic for tests; never called on the matching hot path.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let mut seen = vec![false; self.slots.len()];
+        let mut live = 0;
+        for (side, levels) in [(Side::Buy, &self.bids), (Side::Sell, &self.asks)] {
+            for (&price, level) in levels {
+                if level.head.is_none() || level.tail.is_none() {
+                    return Err("empty level retained");
+                }
+                let mut previous = None;
+                let mut current = level.head;
+                while let Some(index) = current {
+                    if index >= seen.len() || seen[index] {
+                        return Err("invalid link or cycle");
+                    }
+                    seen[index] = true;
+                    let Slot::Occupied(node) = &self.slots[index] else {
+                        return Err("linked vacant slot");
+                    };
+                    if node.prev != previous
+                        || node.side != side
+                        || node.price != price
+                        || node.quantity == 0
+                        || self.by_id.get(&node.id) != Some(&index)
+                    {
+                        return Err("node/index/level mismatch");
+                    }
+                    live += 1;
+                    previous = Some(index);
+                    current = node.next;
+                }
+                if previous != level.tail {
+                    return Err("incorrect tail");
+                }
+            }
+        }
+        if live != self.by_id.len() {
+            return Err("unlinked live order");
+        }
+        let mut free = self.free_head;
+        while let Some(index) = free {
+            if index >= seen.len() || seen[index] {
+                return Err("invalid free list or cycle");
+            }
+            seen[index] = true;
+            let Slot::Vacant { next_free } = self.slots[index] else {
+                return Err("occupied free slot");
+            };
+            free = next_free;
+        }
+        if seen.iter().any(|seen| !seen) {
+            return Err("unreachable slot");
+        }
+        Ok(())
     }
 }
 
-impl Default for OrderBook {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exhaustion_rejects_without_consuming_or_mutating_slots() {
+        let mut book = OrderBook::new();
+        book.next_id = i64::MAX as u64;
+        let (id, _) = book.add_limit_order(Side::Buy, 100, 1).unwrap();
+        assert_eq!(id, i64::MAX as u64);
+        let before = book.storage_stats();
+        assert!(book.add_limit_order(Side::Buy, 100, 1).is_err());
+        assert_eq!(book.storage_stats(), before);
+        book.validate().unwrap();
     }
 }

@@ -1,63 +1,98 @@
-# Order-book benchmark methodology
+# Order-book benchmarks
 
-## Reproduce
+The production book uses eager cancellation with reusable arena slots. Two Criterion
+targets are retained: normal operations, and a focused comparison with the frozen
+lazy baseline (benchmark-only code).
+
+## Run
 
 ```sh
-cargo bench -p engine --bench orderbook_benchmark --locked -- --save-baseline insertion-v1
+cargo bench -p engine --bench orderbook_benchmark --locked
+cargo bench -p engine --bench arena_comparison --locked -- --save-baseline arena-current
+python3 scripts/summarize_arena_bench.py > /tmp/arena-comparison.csv
 ```
 
-Criterion writes HTML to `target/criterion/report/index.html` and machine-readable
-estimates under `target/criterion/<scenario>/insertion-v1/`. On the same machine,
-compare a subsequent implementation using `--baseline insertion-v1` in place of
-`--save-baseline insertion-v1`. Run on a quiet machine and repeat before drawing
-performance conclusions. RabbitMQ and the other services are not required.
+Criterion writes HTML to `target/criterion/report/index.html` and estimates under
+`target/criterion/<scenario>/<baseline>/`. Set `ARENA_FIRST=1` on the comparison
+command to reverse implementation order. Use a new baseline name for a fresh run,
+and pass the same `--baseline` name to the exporter. Dependencies and protoc are
+needed; RabbitMQ, SQLite services, and the frontend are not.
 
-The Cargo workspace pins dependency resolution through `Cargo.lock`. The bench
-uses the optimized Cargo bench profile, Criterion 0.5.1, 100 samples, a three-second
-warmup, and a five-second target measurement window per scenario.
+## What is measured
 
-Each operation starts from a fresh book with 1,000 bid levels (9999 down to 9000)
-and 1,000 ask levels (10001 up to 11000), one order of quantity 10 per level.
-`iter_batched_ref` with `BatchSize::PerIteration` excludes fixture construction
-and destruction. Inputs pass through `black_box` and the book mutates in place.
-The book is recently constructed and likely cache-hot; no cold-cache claims are made.
+Normal-operation fixtures contain 1,000 bid levels (9999 down to 9000) and 1,000 ask
+levels (10001 up to 11000), each with one order of quantity 10:
 
-| Scenario | Operation |
+| Scenario | Timed operation |
 | --- | --- |
-| No match | Buy 10 at 9000, appending to an existing bid level |
-| Full match | Buy 10 at 10001, removing one resting ask and its price level |
-| Walk the book | Buy 50 at 10005, consuming five ask levels |
-| Partial fill | Buy 5 at 10001, leaving 5 on the resting ask |
-| Cancellation | Cancel resting order 1 through the ID index; queue cleanup is lazy |
+| No match | Buy 10 at 9000; append to an existing bid level |
+| Full match | Buy 10 at 10001; consume one resting ask |
+| Walk the book | Buy 50 at 10005; consume five ask levels |
+| Partial fill | Buy 5 at 10001; leave 5 on the resting ask |
+| Cancellation | Cancel resting order 1 and reclaim its slot/empty price level |
 
-## November 13, 2026 baseline
+`iter_batched_ref` excludes fixture creation and book destruction. Inputs are
+black-boxed and books mutate in place. Fixtures are recently constructed; no
+cold-cache behavior is claimed. Normal Criterion defaults are 100 samples, a 3 s
+warmup, and 5 s target measurement per case. The comparison uses 20 samples, a
+500 ms warmup, and 1 s target measurement over 22 cases.
 
-- CPU: Apple M4, 10 logical CPUs; memory: 24 GiB.
-- OS: macOS 26.5 (25F71), aarch64-apple-darwin.
-- Rust: rustc 1.92.0 (ded5c06cf, LLVM 21.1.3).
-- Command: the baseline command above, with `--offline` after fetching dependencies.
-- This development-machine run overlapped some validation/build activity. Treat it
-  as a reproducible initial baseline, not a controlled hardware comparison.
+The comparison covers cancelled prefixes, cancelled price levels, cancellation
+itself, directly timed cancel-plus-match lifecycles, a normal full match, and churn
+with/without a live anchor. See the [design, tests, and benchmark guide](docs/arena-cancellation-comparison.md)
+for exact boundaries and why cancellation can cost more while matching spikes
+shrink. The legacy implementation is never linked into the matching service.
 
-| Scenario | Point estimate | Criterion 95% interval |
+## Recorded comparison
+
+Recorded December 5, 2026: Apple M4, 10 logical CPUs, 24 GiB; macOS 26.5
+(25F71), aarch64-apple-darwin; rustc 1.92.0 (`ded5c06cf`, LLVM 21.1.3), Criterion
+0.5.1, optimized Cargo bench profile. Commands above were run with `--offline` and
+already fetched dependencies. The comparison ran lazy-first, then arena; normal
+benchmarks ran afterward. Tests/build jobs were not run alongside timed suites.
+
+| Timed operation | Lazy (µs) | Production arena (µs) |
 | --- | ---: | ---: |
-| No match | 41.423 ns | 41.166–41.675 ns |
-| Full match | 133.59 ns | 130.94–136.54 ns |
-| Walk the book | 417.74 ns | 409.99–428.66 ns |
-| Partial fill | 52.287 ns | 50.970–54.073 ns |
-| Cancellation | 27.984 ns | 27.294–28.931 ns |
+| Match after 10,000 same-price cancellations | 100.540 | 0.044 |
+| Match across 10,000 cancelled price levels | 496.542 | 0.050 |
+| Cancel 10,000 at a surviving price | 310.282 | 273.845 |
+| Cancel 10,000 distinct price levels | 264.491 | 510.309 |
+| Cancel then match, same price | 408.067 | 271.407 |
+| Cancel then match, distinct prices | 758.131 | 511.733 |
+| One-maker full match | 0.139 | 0.047 |
+| 10,000 insert/cancel cycles, emptying level | 388.265 | 291.146 |
+| 10,000 insert/cancel cycles, live anchor | 376.426 | 221.035 |
 
-The checked-in [Criterion output](benchmarks/2026-11-13-insertion-v1.txt) records
-sampling and outliers. These intervals describe Criterion's estimate of the
-microbenchmark timing; they are not production p95/p99 latency measurements.
+[Current comparison CSV](benchmarks/2026-12-05-arena-comparison.csv) retains all 22
+point estimates and 95% estimate confidence intervals. The [curated pre-migration
+comparison](benchmarks/2026-12-04-arena-comparison.csv) keeps the same cases from the
+original experiment, including its reversed-order pass and anchored-churn control.
+Only those important historical cases were retained, not all intermediate sweeps.
+Moving the frozen baseline into the benchmark crate changes its compilation
+context; do not interpret differences between the two dates as a controlled
+regression/improvement in the algorithms.
 
-Earlier measurements (roughly 50–52 microseconds in the initial November run,
-and 111–116 microseconds in the old README) included destruction of the entire
-2,000-order book in the timed closure. The apparent difference primarily reflects
-corrected measurement boundaries. **It is not evidence of an equivalent matching
-speedup.**
+The important finding is elimination of deferred cleanup. Total lifecycle cost
+and cancellation itself must also be inspected: arena cancellation at distinct
+prices costs more upfront in this run. Historical runs also included slower
+empty-level churn; current timings differ. These are workload- and environment-
+dependent results, not a claim that eager cancellation always wins.
 
-The suite does not measure service throughput, network latency, queueing delays,
-SQLite latency, broker failures, allocation counts, or production workload mixes.
-Those require separate experiments. Avoid converting these timings into an
-end-to-end orders-per-second claim.
+Normal production-book estimates, nanoseconds:
+
+| Operation | Point estimate | Criterion 95% interval |
+| --- | ---: | ---: |
+| No match | 34.551 | 34.193–34.986 |
+| Full match | 49.257 | 48.685–49.930 |
+| Five-level walk | 218.142 | 217.171–219.225 |
+| Partial fill | 23.627 | 23.214–24.190 |
+| Cancellation | 68.463 | 68.087–68.968 |
+
+Results are local in-process estimates, not production p95/p99 latency or
+HTTP-to-database throughput. Estimate confidence intervals are not latency
+percentiles. CPU frequency, cache state, allocator behavior, and background apps
+were not controlled; repeat on a quiet machine before drawing conclusions.
+No allocation profiling or RSS comparison was performed.
+
+Earlier README timings included destruction of the entire 2,000-order book in the
+timed closure. They are not comparable and are not evidence of a matching speedup.

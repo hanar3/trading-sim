@@ -30,3 +30,7 @@ tracing = "0.1.41"
 
 [build-dependencies]
 prost-build = "0.14.1"
+
+[[bench]]
+name = "arena_comparison"
+harness = false

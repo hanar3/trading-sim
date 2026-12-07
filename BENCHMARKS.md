@@ -96,3 +96,26 @@ No allocation profiling or RSS comparison was performed.
 
 Earlier README timings included destruction of the entire 2,000-order book in the
 timed closure. They are not comparable and are not evidence of a matching speedup.
+
+## Storage module extraction — December 6, 2026
+
+A short local before/after check compared the integrated arena book with the
+extracted `Arena<T>` and `LinkedQueues<T>` modules. Both use eager cancellation.
+Criterion used 20 samples, 0.3-second warmup and 1-second measurement per case;
+setup and final destruction remain outside the timer.
+
+| Operation | Before (ns) | After (ns) | Change |
+| --- | ---: | ---: | ---: |
+| No match | 36.64 | 33.90 | −7.5% |
+| Full match | 53.85 | 63.25 | +17.4% |
+| Five-level walk | 229.94 | 237.05 | +3.1% |
+| Partial fill | 23.60 | 24.39 | +3.3% |
+| Cancellation | 70.56 | 71.76 | +1.7% |
+
+[Estimates and confidence intervals](benchmarks/2026-12-06-storage-extraction.csv).
+The extraction improves encapsulation; this check does not establish a universal
+performance improvement. Single-maker full matching was about 9.4 ns slower in
+this run. Small helper inlining was explored before the final measurement, so
+these are development measurements rather than an unbiased statistical study.
+Longer repeated runs would be needed to characterize the differences reliably.
+The earlier lazy-versus-arena CSV predates this extraction.

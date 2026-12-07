@@ -63,9 +63,10 @@ The matching engine implements a price-time priority order book.
 Orders are organized by price level, with FIFO ordering within each level:
 
 - `BTreeMap` maintains ordered price levels.
-- A shared slot arena (`Vec`) stores orders with previous/next indices.
-- Each price level keeps a FIFO head/tail; vacant slots form a reusable free list.
-- `HashMap` maps order IDs to private slot indices for direct lookup.
+- Each price level holds an opaque FIFO queue descriptor.
+- `LinkedQueues<Order>` owns shared queue storage, arbitrary unlinking, and FIFO links.
+- A reusable `Arena<T>` underneath it owns occupied/vacant slots and the free list.
+- `HashMap` maps order IDs to opaque entry handles for direct lookup.
 
 Buy orders are matched against the lowest available ask, while sell orders are matched against the highest available bid.
 
@@ -74,9 +75,10 @@ returns the slot to the free list. No cancelled entries are left for a future
 matching call to traverse. Queue unlinking is constant work; price-tree lookup and
 empty-level removal remain O(log P). The arena retains peak capacity for reuse.
 
-Slot indices never leave the book. Callers use monotonically assigned order IDs,
-and snapshots are copies; introducing public/cached slot handles would require
-revisiting stale-handle protection.
+Slot indices and neighbour links stay inside the storage modules. The book uses
+opaque handles; API clients use monotonically assigned order IDs and receive order
+copies. Introducing external/cached storage handles would require revisiting
+stale-handle protection.
 
 When an incoming limit order crosses the spread, the engine consumes available liquidity according to price priority and then time priority. Any remaining quantity is added to the corresponding side of the book.
 
@@ -108,9 +110,10 @@ This separation keeps persistence concerns independent of the matching engine.
 The matching loop has one writer on a dedicated thread. Tests cover price priority,
 FIFO, maker-price execution, partial fills, quantity conservation, and cancellation
 at every queue position on both sides. A deterministic 16,000-command workload is
-checked against a separate vector-based reference model, with queue/free-list
-invariants validated after every command. Tests also cover every removal order of
-a four-order queue, fragmented slot reuse, vector growth, and last-level cleanup.
+checked against a separate vector-based reference model. Independent arena and
+queue tests cover slot reuse, non-trading payloads, every removal order of a
+four-entry queue, queue isolation, fragmented reuse, growth, and link/free-list
+invariants. Book tests focus on trading behavior and price-level cleanup.
 
 - Invalid sides, zero values, unsupported pairs, and values outside the supported
   signed 64-bit range are rejected before matching. The gateway limits currency
@@ -179,8 +182,9 @@ Potential improvements include:
 flowchart TB
     OB["OrderBook"] --> BIDS["Bids: BTreeMap"]
     OB --> ASKS["Asks: BTreeMap"]
-    OB --> INDEX["HashMap: OrderId → slot"]
-    OB --> ARENA["Shared Vec of occupied / vacant slots"]
+    OB --> INDEX["HashMap: OrderId → opaque handle"]
+    OB --> QUEUES["LinkedQueues: FIFO operations"]
+    QUEUES --> ARENA["Arena: occupied / vacant slots"]
     BIDS --> BIDLEVEL["Price level: head / tail"]
     ASKS --> ASKLEVEL["Price level: head / tail"]
     BIDLEVEL --> BIDQ["Slot links preserve buy FIFO"]
@@ -188,12 +192,16 @@ flowchart TB
     BIDQ -.-> ARENA
     ASKQ -.-> ARENA
     INDEX -.-> ARENA
-    OB --> FREE["Free-list head"]
+    ARENA --> FREE["Free-list head"]
     FREE --> VACANT["Vacant slot → next free slot"]
     VACANT -.-> ARENA
 ```
 
-The order book maintains separate bid and ask sides, each organized by price. Each price level holds the head and tail of an indexed doubly linked FIFO queue. A separate hash map resolves order IDs to slots. Cancellation reconnects neighbours immediately, and subsequent insertion can reuse the slot at the logical tail without changing FIFO priority.
+The order book maintains separate bid and ask sides, each organized by price. The book owns price maps, crossing rules, quantities, and order-ID lookup. It
+calls a separate indexed-queue interface to append, inspect the front, update a
+value, or remove an entry. That module owns all neighbour/head/tail changes; its
+arena owns slot allocation and reuse. Neither links nor allocator diagnostics are
+part of the book interface.
 
 ```mermaid
 flowchart TD

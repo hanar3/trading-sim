@@ -5,54 +5,76 @@ The matching service now uses the standard-library-only arena book in
 frozen in [`engine/benches/support/lazy_book.rs`](../engine/benches/support/lazy_book.rs)
 and compiled only by the comparison benchmark. There is one production book.
 
-## Structure and safety
+## Modules and interfaces
 
-- A shared `Vec<Slot>` stores occupied orders or a vacant slot's next-free index.
-- Each price level has a head and tail; orders carry previous/next indices.
-- The order-ID hash index resolves the current slot on each public operation.
-- Cancellation and maker completion repair every neighbour/level/index reference
-  before returning the slot to the free list. Empty price levels are removed.
-- Partial fills stay at the head. A residual taker appends at the tail; a fully
-  executed taker never allocates a slot. Reused slot numbers do not determine FIFO.
-- Integer indices survive vector reallocation because insertion does not shift
-  existing slots. Growth can still allocate/copy; capacity is retained for reuse.
+| Module | Owns | Interface exercised by its tests |
+| --- | --- | --- |
+| [`arena.rs`](../engine/src/arena.rs) | Occupied/vacant slots, free-list reuse, value lifetime | Insert, get/mutate, remove |
+| [`indexed_queue.rs`](../engine/src/indexed_queue.rs) | Multiple FIFO queues sharing an arena; owner identity and all links | Append, front/get/mutate, arbitrary remove, empty check |
+| [`book.rs`](../engine/src/book.rs) | Price maps, crossing rules, fills, quantities, order IDs | Place, cancel, order lookup, best prices, active order copies |
 
-No raw pointers, unsafe code, arena dependency, or per-order `Rc<RefCell<_>>` is
-used in production. Unlinking itself is constant neighbour work, but full
-cancellation includes expected hash operations and O(log P) price-tree work.
-This does not claim fixed-capacity or hard real-time operation.
+Queue descriptors live at price levels like collection values. Entry handles are
+opaque; the book never reads head/tail, neighbouring indices, vacant slots, or the
+free-list head. Empty price levels remain the book's responsibility. The storage
+interface is concrete/generic over its payload, not a trait-object framework.
 
-Slot indices remain private. Public lookups return order copies, not reusable
-handles. Plain indices require all links/indexes to be repaired before reuse;
-there is no generation check to detect an arbitrary stale slot. Add generations
-before exposing handles or retaining them in external caches.
+A queue identity stored with each node rejects removal through a different queue
+in the same storage. Descriptors and handles belong to their originating storage;
+drain a descriptor before discarding it. Queue descriptors cannot be cloned.
+Indices use a nonzero internal representation so optional links need no separate
+null discriminant; the book does not depend on that layout.
 
-## Tests worth keeping
+The arena keeps an embedded free list. Releasing a slot does not allocate another
+free-list entry. Partial fills remain at the queue head; residual takers append at
+the tail. Arena growth may allocate/copy and retains peak capacity. Queue unlinking
+is constant neighbour work, but cancellation still includes expected hash work
+and O(log P) price-tree lookup/removal. This is not a hard real-time allocator.
 
-The public book suite exercises:
+No raw pointers, unsafe code, arena dependency, or per-order reference-counted
+ownership are used. Plain handles are not generation checked: they expire on
+removal, and after reuse could identify another occupant. They stay inside the
+book/storage implementation; API clients use monotonically assigned order IDs.
+Revisit generation checking before exposing handles or caching them externally.
 
-| Behavior | What protects it |
-| --- | --- |
-| Empty queue / sole-order removal | Best prices, lookup, storage state, invariant check |
-| Append and FIFO on both sides | Exact maker IDs and execution sequence |
-| Head, middle, tail, and all four-order removal permutations | Surviving queue order and clean refill |
-| Best and non-best price-level removal | Correct next price and preserved opposite side |
-| Partial fill, partial-fill cancellation, full maker removal | Exact quantities, prices, residuals, and next FIFO maker |
-| Free-list reuse across sides/prices | 10,000 churn cycles reuse one slot |
-| Fragmented reuse, free-list exhaustion, vector growth | No unnecessary capacity growth while vacancies exist; subsequent FIFO remains valid |
-| Old cancelled/filled IDs | Cannot cancel a new occupant after reuse |
-| Invalid input / ID exhaustion / numeric boundaries | No unintended state/ID changes; maximum supported values match |
-| Trade-buffer reuse | No previous fills leak into subsequent orders |
-| Mixed trading operations | 16,000 deterministic commands compared with an independent vector model |
+## Separate correctness tests
 
-`validate()` checks live/free slot coverage, cycles, reciprocal links, head/tail,
-price/side membership, positive quantities, and ID-index consistency. Tests call
-it after operations; matching never pays for this diagnostic.
+Arena tests use strings and drop-counted values, independently of orders:
 
-The service-level test feeds actual commands into `matching_engine_loop` and checks
-acceptance-before-trade ordering, correlation IDs, cancellation, partial fills,
-FIFO after reuse, and continued operation after invalid input. The system smoke
-test additionally checks HTTP, protobuf/TCP, RabbitMQ, persistence, SSE, and progress.
+- Insert, mutable access, removal, vacant lookup, and double removal.
+- Repeated and fragmented slot reuse before growth; live values survive growth.
+- Removed/replaced/remaining values are each dropped exactly once.
+
+Queue tests use integers/strings, independently of matching:
+
+- Empty/single-entry queues, append, mutable access, drain, and refill.
+- Head/middle/tail removal preserves every survivor's FIFO order before a new tail.
+- Every removal permutation of four entries, followed by clean refill.
+- Queue isolation and foreign-queue removal rejection.
+- Fragmented reuse and growth while another queue remains live.
+- 10,000 deterministic mixed operations across three queues compared to independent
+  vector models, with link and arena invariants checked after every operation.
+
+The arena free-list and queue-link diagnostics are compiled only for tests. They
+are neither called by matching nor exposed through `OrderBook`.
+
+Book tests retain price/time priority, maker execution price, partial-fill and
+cancellation semantics, residual quantities, empty-level cleanup, stale external
+order-ID behavior, invalid inputs, maximum numeric values, ID exhaustion, and
+trade-buffer isolation. Its 16,000-command comparison checks trades and active
+orders against an independent vector model; it makes no assertions about slots,
+capacity, or free lists.
+
+The matching-service test checks command/event ordering, correlation IDs, FIFO
+after partial cancellation, and invalid input. The system smoke test checks HTTP,
+protobuf/TCP, RabbitMQ, persistence, SSE, and progress using the same book.
+
+Run storage and domain suites separately:
+
+```sh
+cargo test -p engine arena::tests
+cargo test -p engine indexed_queue::tests
+cargo test -p engine --test order_book
+```
 
 ## Retained benchmarks
 

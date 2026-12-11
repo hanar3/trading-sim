@@ -1,6 +1,8 @@
 use engine::{
-    configuration::get_configuration, event_queue::queue_loop,
-    matching_engine::matching_engine_loop, messages::trading::wire_message::Payload,
+    configuration::get_configuration,
+    event_queue::queue_loop,
+    matching_engine::{EngineBook, run_matching_engine},
+    messages::trading::wire_message::Payload,
 };
 use tokio::{
     io::BufReader,
@@ -32,6 +34,8 @@ async fn main() -> std::io::Result<()> {
 
     let config = get_configuration().expect("Failed to read config file");
 
+    let book = EngineBook::open(&config.application)?;
+
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<Payload>(1024);
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Payload>(1024);
     let listener =
@@ -39,7 +43,10 @@ async fn main() -> std::io::Result<()> {
 
     let _engine_handle = std::thread::spawn(move || {
         log::info!("starting matching engine");
-        matching_engine_loop(command_rx, event_tx, config.application);
+        if let Err(error) = run_matching_engine(command_rx, event_tx, config.application, book) {
+            log::error!("matching engine failed: {error}; stopping engine");
+            std::process::exit(1);
+        }
     });
 
     let _event_queue_handle = tokio::spawn(async move {

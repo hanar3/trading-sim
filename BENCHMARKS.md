@@ -119,3 +119,170 @@ this run. Small helper inlining was explored before the final measurement, so
 these are development measurements rather than an unbiased statistical study.
 Longer repeated runs would be needed to characterize the differences reliably.
 The earlier lazy-versus-arena CSV predates this extraction.
+
+## Real engine with command archiving — December 11, 2026
+
+Environment: Apple M4, 24 GiB RAM, macOS 26.5 (25F71), aarch64;
+rustc 1.92.0, optimized release profile; Aerolith Archive 0.1.0 and local
+Docker RabbitMQ 3.13.7 (`rabbitmq:3-management`, image ID
+`sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69`).
+Archives and logs were on the host APFS filesystem under the OS temporary
+directory, not a RAM disk. No builds or other benchmark jobs ran during collection.
+
+`engine/examples/engine_load.rs` launches the real optimized engine binary and
+compares archive off/on through TCP input and RabbitMQ output. It does not call
+`OrderBook` or the matching loop directly. The gateway, SQLite persistor and UI
+are excluded. RabbitMQ must be running locally with the repository's default
+admin/pass credentials and ports. No other service consumes the isolated queues.
+
+Reproduce from the repository root:
+
+```sh
+docker compose up -d
+cargo build -p engine --release --bin engine --example engine_load --locked
+target/release/examples/engine_load target/release/engine 400 3 > /tmp/engine-archive-throughput.csv
+```
+
+Arguments are engine binary path, measured five-command cycles per run, and
+repetitions. The defaults are the values above. Each run creates a new server,
+archive directory and durable RabbitMQ queue and removes them afterward. A
+200-command warmup precedes 2,000 measured commands. Startup, archive creation,
+workload preparation, warmup and shutdown are outside the measured interval.
+Runs execute sequentially, with mode order reversed in the second repetition.
+Normal per-command engine INFO logging remains enabled and goes to a temporary
+file in both modes. TCP_NODELAY is enabled on the load generator connection.
+
+Each cycle performs these commands, at price 100:
+
+1. Buy 10 (rests).
+2. Sell 4 (partially fills the buy).
+3. Sell 6 (fully fills the remainder).
+4. Buy 7 (rests).
+5. Cancel that last buy.
+
+Thus 80% are new orders and 20% cancellations, generating seven events per five
+commands. The book returns to empty every cycle: this is a small-book workload,
+not a deep-book capacity test. Every output payload, order ID, quantity and fill
+is checked against the expected result, including during warmup. Both modes run
+the same commands. Archive-on uses the existing CRC32 and `DataAndMetadata` sync
+policies and completes each append before matching; no batching is added.
+
+Two closed-loop concurrency levels are measured: one outstanding command, and a
+maximum of 32. A slot becomes available when all expected events for that command
+arrive. Latency runs from immediately before the TCP write to receipt/decoding of
+the command's final event at the benchmark RabbitMQ consumer. It includes socket
+I/O, engine queues, matching, event construction, broker delivery, and archive
+encoding/checksum/sync when enabled. It excludes time waiting for a free admission
+slot. The benchmark consumer uses automatic acknowledgements (`no_ack`); the real
+engine still publishes persistent messages and waits for publisher confirms. The
+consumer can observe an event before the publisher receives its confirm: these
+latencies measure delivery, not an independent guarantee of durable commit.
+
+Throughput is completed commands divided by measured wall time, including initial
+pipeline fill and final drain. New orders/sec is 0.8 times commands/sec for this
+mix. Percentiles use nearest-rank observed samples, not Criterion estimate
+confidence intervals. A full HTTP-to-database measurement would have a different
+boundary. Closed-loop results do not characterize overload or an open-loop SLA;
+with 32 outstanding requests, queueing is deliberately included in latency.
+
+Results below are medians of three per-run values, including medians of the
+per-run latency percentiles (not pooled percentiles):
+
+| Outstanding commands | Archive | Commands/sec | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | off | 4,020 | 0.199 | 0.375 | 0.408 |
+| 1 | on | 195 | 5.059 | 6.819 | 8.305 |
+| 32 | off | 4,220 | 7.549 | 8.184 | 8.819 |
+| 32 | on | 261 | 122.516 | 130.522 | 135.478 |
+
+[Raw results](benchmarks/2026-12-11-engine-archive-throughput.csv) retain each
+run's duration, throughput, mean, p50, p95, p99 and maximum. There are 6,000
+measured commands per mode/window, 24,000 total plus 2,400 warmup commands.
+
+Per-command durable archiving reduced observed throughput by 95.1% at window 1
+and 93.8% at window 32 (about 20.6× and 16.2× slower, respectively). At window 1,
+median latency increased from 0.199 ms to 5.059 ms. These compare complete modes,
+including encoding, CRC and storage; no isolated syscall profiling was performed.
+The pipeline improves archived throughput to about 261 commands/sec but median
+latency reaches about 123 ms because commands wait behind earlier writes.
+
+The archive-off ceiling also includes the real engine's serial RabbitMQ publisher
+confirm path, so this is not an in-memory matching capacity measurement. These
+results cannot be compared directly with the nanosecond book microbenchmarks.
+They measure the current synchronous durability policy; group commit would be a
+different policy/implementation requiring its own benchmark and correctness work.
+
+This is a short local comparison, not a production capacity or latency SLA. The
+load generator, engine and Docker broker share the host, and CPU affinity, frequency,
+background activity, SSD cache, and thermal state are uncontrolled. `sync_all` is
+the configured OS/filesystem synchronization primitive, not an independently
+verified hardware power-loss guarantee. No power-loss or long-duration overload
+test was performed.
+
+## Group-commit comparison — December 11, 2026
+
+The same real-engine load runner can compare four policies:
+
+```sh
+cargo build -p engine --release --bin engine --example engine_load --locked
+target/release/examples/engine_load target/release/engine 400 3 group > /tmp/engine-group-commit.csv
+```
+
+CSV `archive` labels are `off`, `on` (per-command sync), `group16_0us` (drain up
+to 16 queued commands without waiting), and `group16_200us` (up to 16 with a
+200 µs collection deadline). The per-command mode is explicitly pinned to size
+1, so inherited batch settings cannot change its behavior. Defaults remain the
+previous off/on comparison if the final `group` argument is omitted.
+
+All boundaries, workload, validation, warmup, logging, synchronization strength,
+host and broker settings match the real-engine benchmark above. The runner
+rotates mode order between repetitions. New runs use fresh archives; results
+compare all modes in this run rather than treating the earlier CSV as a control.
+No build/test work runs concurrently with the timed collection. Each of the
+eight mode/window combinations gets three runs of 2,000 measured commands plus
+200 warmup commands per run (48,000 measured commands total).
+
+Group mode does not merely acknowledge writes before syncing: the entire group
+is durably appended before matching any command in it. Groups use one Aerolith
+frame, with application-envelope overhead; a single-command group retains the
+old record format. At window 1 there is no opportunity to amortize writes. The
+positive-delay policy can add latency under light traffic, including timer
+rounding/scheduling. At window 32, commands can share synchronization work.
+
+Medians of three per-run values (including median per-run percentiles):
+
+| Outstanding | Archive policy | Commands/sec | p50 (ms) | p95 (ms) | p99 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | off | 3,990 | 0.201 | 0.378 | 0.405 |
+| 1 | on | 181 | 5.443 | 7.272 | 8.393 |
+| 1 | group16_0us | 191 | 5.133 | 6.960 | 8.102 |
+| 1 | group16_200us | 140 | 7.075 | 9.121 | 10.142 |
+| 32 | off | 4,390 | 7.332 | 7.745 | 8.289 |
+| 32 | on | 271 | 119.439 | 129.483 | 131.623 |
+| 32 | group16_0us | 5,183 | 6.029 | 6.774 | 9.498 |
+| 32 | group16_200us | 4,869 | 6.119 | 8.355 | 9.238 |
+
+[Per-run CSV](benchmarks/2026-12-11-engine-group-commit.csv). At window 1, immediate
+draining still writes one command at a time: the similar results provide no
+evidence of an amortization benefit. The positive-delay policy worsens latency
+and throughput under that workload. Timer resolution and scheduling mean a
+200 µs collection setting does not imply only 200 µs of added observed latency.
+
+At window 32, group commit removes most of the per-command sync bottleneck.
+Immediate draining improved median throughput 19.1× over per-command sync,
+with p50 latency 95.0% lower and p99 92.8% lower at window 32. The 200 µs
+policy improved throughput 18.0× but added no benefit over immediate draining
+in this run.
+
+Actual group sizes and syscall counts were not instrumented; the policy is a
+maximum of 16, not a claim that every group contained 16 commands. Rates also
+depend on the serial publisher-confirm path. Grouped throughput in this run
+exceeded the archive-off reference; batching changes event burst timing and the
+whole pipeline is being measured. This is not evidence that durable writes are
+inherently faster than memory, and no isolated broker/scheduler profiling was
+performed. Treat the modes as whole-server policies for this workload.
+
+The immediate-drain policy offers the useful tradeoff demonstrated here: share
+writes when commands are queued, without deliberately waiting for more commands
+at low traffic. Per-command sync remains the default. Existing power-loss,
+external event recovery, closed-loop load and local-machine limitations apply.

@@ -7,3 +7,7 @@ web/dist/
 .local/
 *.sqlite-shm
 *.sqlite-wal
+
+# Default engine archive directory (relative to launch directory)
+/data/engine-archive/
+/engine/data/engine-archive/

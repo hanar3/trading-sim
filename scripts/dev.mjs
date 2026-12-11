@@ -1,16 +1,25 @@
 #!/usr/bin/env node
-// One command starts an isolated engine session; no existing SQLite file or queue is reused.
+// Start a fresh workspace or resume an archived session with its database and queue.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, open } from "node:fs/promises";
-import { createServer } from "node:net";
+import { mkdir, open, readFile, realpath, stat } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { parseArgs } from "node:util";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const enginePort = process.env.ENGINE_PORT ?? "4000";
 const apiPort = process.env.API_PORT ?? "3000";
 const webPort = process.env.WEB_PORT ?? "5173";
+const { values: flags } = parseArgs({
+  options: {
+    archive: { type: "boolean", default: false },
+    seed: { type: "boolean", default: false },
+    resume: { type: "string" },
+  },
+});
+const archive = flags.archive || flags.resume !== undefined;
 const children = [];
 const handles = [];
 let stopping = false;
@@ -77,9 +86,51 @@ function command(binary, args) {
     throw result.error ?? new Error(`${binary} exited with ${result.status}`);
 }
 try {
+  let session;
+  let directory;
+  if (flags.resume !== undefined) {
+    if (!flags.resume)
+      throw new Error("--resume requires a session ID or session directory.");
+    const requested = flags.resume.startsWith("web-")
+      ? path.join(root, ".local", flags.resume)
+      : path.resolve(root, flags.resume);
+    directory = await realpath(requested);
+    const local = await realpath(path.join(root, ".local"));
+    session = path.basename(directory);
+    if (
+      path.dirname(directory) !== local ||
+      !/^web-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session)
+    )
+      throw new Error(
+        "Resume requires a web session directory directly inside this project's .local directory.",
+      );
+    for (const filename of ["db.sqlite", "archive/archive.catalog"]) {
+      try {
+        if (!(await stat(path.join(directory, filename))).isFile())
+          throw new Error();
+      } catch {
+        throw new Error(
+          `Cannot resume: ${filename} is missing. Choose a session started with --archive.`,
+        );
+      }
+    }
+  } else {
+    session = `web-${randomUUID()}`;
+    directory = path.join(root, ".local", session);
+  }
   if (new Set([enginePort, apiPort, webPort]).size !== 3)
     throw new Error("Engine, API, and web ports must be different.");
   for (const port of [enginePort, apiPort, webPort]) await available(port);
+  if (flags.resume !== undefined) {
+    console.log(
+      `Resuming ${session}. Allowing 10 seconds for the previous archive owner's heartbeat to expire.`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10100));
+    if (flags.seed)
+      console.log(
+        "Skipping --seed while resuming; existing orders will be restored.",
+      );
+  }
   command("cargo", ["build", "--workspace", "--locked"]);
   command("docker", ["compose", "up", "-d"]);
   await waitFor(
@@ -94,9 +145,7 @@ try {
       ).ok,
     "RabbitMQ",
   );
-  const session = `web-${randomUUID()}`;
-  const directory = path.join(root, ".local", session);
-  await mkdir(directory, { recursive: true });
+  if (flags.resume === undefined) await mkdir(directory, { recursive: true });
   const env = {
     ...process.env,
     APP_AMQP__CHANNEL: session,
@@ -107,17 +156,35 @@ try {
     APP_AMQP__PASSWORD: "pass",
     APP_DATABASE__FILE: path.join(directory, "db.sqlite"),
   };
+  const archiveEnv = archive
+    ? {
+        APP_APPLICATION__ARCHIVE__ENABLED: "true",
+        APP_APPLICATION__ARCHIVE__DIRECTORY: path.join(directory, "archive"),
+        APP_APPLICATION__ARCHIVE__MAX_BATCH_SIZE: "16",
+        APP_APPLICATION__ARCHIVE__MAX_BATCH_DELAY_US: "0",
+      }
+    : {};
   console.log(`\nSession data and logs: ${directory}`);
+  if (archive)
+    console.log(
+      `Archive: ${archiveEnv.APP_APPLICATION__ARCHIVE__DIRECTORY} (group commit: up to 16 commands, no collection delay)`,
+    );
+  let engineLogOffset = 0;
   for (const [service, extra] of [
-    ["engine", { APP_APPLICATION__PORT: enginePort }],
+    ["engine", { APP_APPLICATION__PORT: enginePort, ...archiveEnv }],
     ["message-persistor", {}],
     [
       "api-gateway",
       { APP_APPLICATION__PORT: apiPort, APP_ENGINE__PORT: enginePort },
     ],
   ]) {
-    const log = await open(path.join(directory, `${service}.log`), "w");
+    const log = await open(
+      path.join(directory, `${service}.log`),
+      flags.resume === undefined ? "w" : "a",
+    );
     handles.push(log);
+    if (service === "engine") engineLogOffset = (await log.stat()).size;
+    await log.write(`\n--- Dev startup ${new Date().toISOString()} ---\n`);
     const child = spawn(path.join(root, "target/debug", service), {
       cwd: root,
       env: { ...env, ...extra },
@@ -135,6 +202,44 @@ try {
         stop(1);
       }
     });
+    if (service === "engine") {
+      // Acquire archive ownership before starting consumers of the existing queue.
+      await waitFor(
+        () =>
+          new Promise((resolve) => {
+            const socket = createConnection({
+              host: "127.0.0.1",
+              port: Number(enginePort),
+            });
+            socket.setTimeout(1000);
+            socket.once("connect", () => {
+              socket.destroy();
+              resolve(true);
+            });
+            socket.once("error", () => {
+              socket.destroy();
+              resolve(false);
+            });
+            socket.once("timeout", () => {
+              socket.destroy();
+              resolve(false);
+            });
+          }),
+        "engine startup and archive replay",
+      );
+    }
+  }
+  if (archive) {
+    const log = (await readFile(path.join(directory, "engine.log")))
+      .subarray(engineLogOffset)
+      .toString();
+    const restored = log.match(/restored archive at command sequence (\d+)/);
+    console.log(
+      restored
+        ? `Archive replay complete: restored command sequence ${restored[1]}.`
+        : `Archive startup complete. See ${path.join(directory, "engine.log")}.`,
+    );
+    console.log(`Resume after stopping: npm run dev -- --resume ${session}`);
   }
   await waitFor(async () => {
     const response = await fetch(`http://127.0.0.1:${apiPort}/market`, {
@@ -143,7 +248,7 @@ try {
     return response.ok && (await response.json()).status === "live";
   }, "the market feed");
   // An explicit demo flag places real simulated orders through the HTTP gateway.
-  if (process.argv.includes("--seed")) {
+  if (flags.seed && flags.resume === undefined) {
     for (let level = 0; level < 12; level++) {
       for (const side of [1, 2]) {
         const response = await fetch(`http://127.0.0.1:${apiPort}/orders`, {

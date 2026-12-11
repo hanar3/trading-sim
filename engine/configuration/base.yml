@@ -1,4 +1,9 @@
 application:
+  archive:
+    enabled: false
+    max_batch_size: 1
+    max_batch_delay_us: 200
+    directory: data/engine-archive
   base_currency:
     name: BTC
     scaling_factor: 8

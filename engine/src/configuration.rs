@@ -17,8 +17,45 @@ pub struct ApplicationSettings {
         deserialize_with = "deserialize_number_from_string"
     )]
     pub port: u16,
+    #[serde(default)]
+    pub archive: ArchiveSettings,
     pub quote_currency: CurrencySettings,
     pub base_currency: CurrencySettings,
+}
+
+#[derive(serde::Deserialize, Debug)]
+pub struct ArchiveSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub directory: std::path::PathBuf,
+    #[serde(
+        default = "default_batch_size",
+        deserialize_with = "deserialize_number_from_string"
+    )]
+    pub max_batch_size: usize,
+    #[serde(
+        default = "default_batch_delay",
+        deserialize_with = "deserialize_number_from_string"
+    )]
+    pub max_batch_delay_us: u64,
+}
+
+fn default_batch_size() -> usize {
+    1
+}
+fn default_batch_delay() -> u64 {
+    200
+}
+impl Default for ArchiveSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: Default::default(),
+            max_batch_size: 1,
+            max_batch_delay_us: 200,
+        }
+    }
 }
 
 #[derive(serde::Deserialize, Debug)]

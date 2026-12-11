@@ -201,6 +201,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aerolith-archive"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36e0da5cf01b548d1c65f258a2c4b697062fbcac1a9294c177b70f577ee04775"
+dependencies = [
+ "aerolith-codec",
+]
+
+[[package]]
+name = "aerolith-codec"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e9acf0e7e18d571ddcaced8b2245c6a3ebff5510dd7cf2f406970006a834c4"
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1254,6 +1269,7 @@ dependencies = [
 name = "engine"
 version = "0.1.0"
 dependencies = [
+ "aerolith-archive",
  "config",
  "criterion",
  "env_logger",

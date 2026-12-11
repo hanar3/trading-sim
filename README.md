@@ -13,7 +13,19 @@ npm run dev -- --seed
 
 Open [the local workspace](http://127.0.0.1:5173). This starts all services with an
 isolated database/queue and seeds actual simulated liquidity through the API.
-Omit `--seed` for an empty book. Requires Node 24, Rust 1.92+, protoc, and Docker.
+Add `--archive` to enable group commit (up to 16 queued commands, no collection
+delay) with a fresh archive inside the session directory:
+
+```sh
+npm run dev -- --seed --archive
+```
+
+After stopping an archived session, use the exact resume command printed at
+startup, e.g. `npm run dev -- --resume .local/web-SESSION_ID`. This reuses its
+archive, database and queue, skips seeding, and prints the replayed command sequence.
+See [dev session resume](LOCAL_RUN.md#resuming-an-archived-dev-session).
+
+Omit `--seed` for a fresh empty book. Requires Node 24, Rust 1.92+, protoc, and Docker.
 
 ![Trading workspace](docs/trading-workspace.jpg)
 
@@ -246,3 +258,11 @@ fresh database; compilation requires no database or `DATABASE_URL`.
 
 CI runs formatting, tests, Clippy, the end-to-end demo with RabbitMQ, and benchmark
 compilation. Market orders and order modification remain unsupported.
+
+### Configurable command archiving
+
+The engine can persist book commands with `aerolith-archive` and restore its book
+before accepting connections. Archiving defaults to off. Enable it with
+`APP_APPLICATION__ARCHIVE__ENABLED=true` and set
+`APP_APPLICATION__ARCHIVE__DIRECTORY` to an absolute archive directory.
+See [configuration, replay and recovery limits](docs/command-journal.md).

@@ -4,6 +4,7 @@
 Build first with `cargo build --workspace --locked`. No third-party Python packages.
 Temporary databases, subprocesses, and this run's queue are cleaned up on exit.
 """
+import argparse
 import base64
 import json
 import os
@@ -49,6 +50,9 @@ def port_ready(port):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--archive", action="store_true", help="Enable archiving and restart the engine")
+    args = parser.parse_args()
     engine_port, http_port = unused_port(), unused_port()
     while engine_port == http_port:
         http_port = unused_port()
@@ -60,9 +64,12 @@ def main():
                       APP_AMQP__CONSUMER_TAG=queue, APP_DATABASE__FILE=str(database),
                       APP_AMQP__HOST="127.0.0.1", APP_AMQP__PORT="5672",
                       APP_AMQP__USERNAME="admin", APP_AMQP__PASSWORD="pass")
+        engine_env = {"APP_APPLICATION__PORT": str(engine_port),
+                      "APP_APPLICATION__ARCHIVE__ENABLED": str(args.archive).lower(),
+                      "APP_APPLICATION__ARCHIVE__DIRECTORY": str(Path(directory) / "archive")}
         try:
             for service, overrides in [
-                ("engine", {"APP_APPLICATION__PORT": str(engine_port)}),
+                ("engine", engine_env),
                 ("message-persistor", {}),
                 ("api-gateway", {"APP_APPLICATION__PORT": str(http_port),
                                  "APP_ENGINE__PORT": str(engine_port)}),
@@ -144,6 +151,15 @@ def main():
                     and snapshot["trades"][0]["maker_order_id"] == "1"
                     and snapshot["trades"][0]["price"] == "5000000000")
             wait_for(market_ready, processes)
+            if args.archive:
+                # Abrupt stop: startup recovers the journal before accepting TCP.
+                processes[0].kill()
+                processes[0].wait(timeout=5)
+                # Aerolith 0.1.0 honors the prior mark heartbeat for 10 seconds.
+                time.sleep(10.1)
+                processes[0] = subprocess.Popen([str(ROOT / "target/debug/engine")],
+                    cwd=ROOT / "engine", env=dict(common, **engine_env), stdout=logs[0], stderr=logs[0])
+                wait_for(lambda: port_ready(engine_port), processes)
             # The gateway can reconstruct its book entirely from committed events.
             processes[2].terminate()
             processes[2].wait(timeout=5)
@@ -205,6 +221,16 @@ def main():
             assert request("DELETE", {"order_id": partial["order_id"]}) == 202
             cancelled = wait_for(lambda: reached(cancelled_id, "cancelled"), processes)
             assert (cancelled["filled"], cancelled["remaining"], cancelled["cancelled_quantity"]) == ("3", "0", "7")
+            if args.archive:
+                # Order 4 existed before the engine restart and must still match.
+                assert request("POST", order(2, 101, 7)) == 202
+                def recovered_fill():
+                    with sqlite3.connect(database) as connection:
+                        return connection.execute(
+                            "SELECT count(*) FROM trades WHERE maker_order_id=4 AND price=101 AND filled_qty=7"
+                        ).fetchone()[0] == 1
+                wait_for(recovered_fill, processes)
+                print("PASS: archived engine abrupt restart, restored order IDs and resting liquidity")
             print("PASS: malformed TCP isolation, HTTP validation, limit match, large integers, cancellation, SQLite persistence, duplicate replay, persistor restart, market snapshot, gateway replay, live SSE updates, correlated order progress, partial/full fills, partial cancellation")
         except Exception:
             for log in logs:
